@@ -94,6 +94,7 @@ class FRPPO(OnPolicyAlgorithm):
         gae_lambda: float = 0.95,
         fr_penalty_tau: Union[float, Schedule] = 1e-3,
         fr_penalty_scale_by_adv: bool = False,
+        clip_range_lp: Union[None, float] = None, # we will clip old logprobs to avoid numerical instability to be between -clip_range_lp and +clip_range_lp
         clip_range_vf: Union[None, float, Schedule] = None,
         normalize_advantage: bool = True,
         ent_coef: float = 0.0,
@@ -183,7 +184,8 @@ class FRPPO(OnPolicyAlgorithm):
                 self.fr_penalty_scale_by_adv = FRPenaltyScaleByAdv.NONE
         else:
             raise ValueError(f"Don't know how to interpret {fr_penalty_scale_by_adv}.")
-
+        
+        self.clip_range_lp = clip_range_lp
         self.clip_range_vf = clip_range_vf
         self.normalize_advantage = normalize_advantage
         self.target_kl = target_kl
@@ -240,11 +242,15 @@ class FRPPO(OnPolicyAlgorithm):
                 if self.normalize_advantage and len(advantages) > 1:
                     advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
+                old_log_prob = rollout_data.old_log_prob
+                if self.clip_range_lp is not None:
+                    old_log_prob = th.clamp(old_log_prob, -self.clip_range_lp, self.clip_range_lp)
+                
                 # ratio between old and new policy, should be one at the first iteration
-                ratio = th.exp(log_prob - rollout_data.old_log_prob)
+                ratio = th.exp(log_prob - old_log_prob)
 
                 # FR2 distance
-                pi_old = th.exp(rollout_data.old_log_prob)
+                pi_old = th.exp(old_log_prob)
                 fr2 = 4.0 * th.mean(th.square(ratio - 1.0) * pi_old)
                 fr2_penalty = (1.0/(8.0*fr_penalty_tau)) * fr2
                 if self.fr_penalty_scale_by_adv == FRPenaltyScaleByAdv.UP_AND_DOWN: 
@@ -289,7 +295,7 @@ class FRPPO(OnPolicyAlgorithm):
                 # and discussion in PR #419: https://github.com/DLR-RM/stable-baselines3/pull/419
                 # and Schulman blog: http://joschu.net/blog/kl-approx.html
                 with th.no_grad():
-                    log_ratio = log_prob - rollout_data.old_log_prob
+                    log_ratio = log_prob - old_log_prob
                     approx_kl_div = th.mean((th.exp(log_ratio) - 1) - log_ratio).cpu().numpy()
                     approx_kl_divs.append(approx_kl_div)
 
